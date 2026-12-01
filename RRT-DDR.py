@@ -106,9 +106,10 @@ class Robot:
         ])
 
         R = np.array([
-            [math.cos(self.theta), -math.sin(self.theta)],
-            [math.sin(self.theta),  math.cos(self.theta)]
+            [math.cos(self.theta + math.pi/2), -math.sin(self.theta + math.pi/2)],
+            [math.sin(self.theta + math.pi/2),  math.cos(self.theta + math.pi/2)]
         ])
+        # Se suma pi/2 para que las ruedas estén alineadas con la dirección del robot
 
         # Transformación a coordenadas globales
         return local @ R.T + np.array([self.x, self.y])
@@ -116,8 +117,8 @@ class Robot:
     def draw(self, ax):
         self.body = Circle((self.x, self.y), self.radius, color="tab:blue", alpha=0.7)
         ax.add_patch(self.body)
-        self.direction, = ax.plot([self.x, self.x + self.radius * math.cos(self.theta + math.pi/2)],
-                                  [self.y, self.y + self.radius * math.sin(self.theta + math.pi/2)], color="tab:red", linewidth=2)
+        self.direction, = ax.plot([self.x, self.x + self.radius * math.cos(self.theta)],
+                                  [self.y, self.y + self.radius * math.sin(self.theta)], color="tab:red", linewidth=2)
         self.left_wheel = Polygon(self.wheelVertices(-1), closed=True, color="tab:gray")
         self.right_wheel = Polygon(self.wheelVertices(1), closed=True, color="tab:gray")
         ax.add_patch(self.left_wheel)
@@ -126,11 +127,11 @@ class Robot:
     def update(self, state):
         self.x, self.y, self.theta = state
         self.body.center = (self.x, self.y)
-        self.direction.set_data([self.x, self.x+self.radius * math.cos(self.theta + math.pi/2)],
-                                [self.y, self.y+self.radius * math.sin(self.theta + math.pi/2)])
+        self.direction.set_data([self.x, self.x+self.radius * math.cos(self.theta)],
+                                [self.y, self.y+self.radius * math.sin(self.theta)])
         self.left_wheel.set_xy(self.wheelVertices(-1))
         self.right_wheel.set_xy(self.wheelVertices(1))
-
+        
 class Environment:
     def __init__(self, world, circles, rectangles):
         self.world = world
@@ -325,18 +326,47 @@ def simulate(robot: Robot, environment: Environment, controls, dt, method='rk4')
             states.append(state.copy())
     return states
         
-def animate(robot, states, ax, interval=50):
+def animate(robot: Robot, states, ax, interval=50):
+    trajectory, = ax.plot([], [], '-', color="tab:orange")
     def update(frame):
         robot.update(states[frame])
-        return robot.body, robot.direction, robot.left_wheel, robot.right_wheel
+        x = [state[0] for state in states[:frame]]
+        y = [state[1] for state in states[:frame]]
+        trajectory.set_data(x, y)
+        return robot.body, robot.direction, robot.left_wheel, robot.right_wheel, trajectory
 
-    return FuncAnimation(
-        ax.figure,
-        update,
-        frames=len(states),
-        interval=interval,
-        blit=True
-    )
+    return FuncAnimation(ax.figure, update, frames = len(states), interval = interval)
+
+def selectStates(event, ax, start_marker, goal_marker):
+    if event.inaxes != ax:
+        return
+
+    # Estado inicial
+    if event.button == 1 and selected_states["selecting_start_angle"]:
+        angle = math.atan2(event.ydata - selected_states["start"][1], event.xdata - selected_states["start"][0])
+        selected_states["start"] = (selected_states["start"][0], selected_states["start"][1], angle)
+        updateDirection(start_direction, selected_states["start"])
+        selected_states["selecting_start_angle"] = not selected_states["selecting_start_angle"]
+
+    elif event.button == 1 and not selected_states["selecting_start_angle"]:
+        selected_states["start"] = (event.xdata, event.ydata, 0.0)
+        start_marker.set_data([event.xdata], [event.ydata])
+        selected_states["selecting_start_angle"] = not selected_states["selecting_start_angle"]
+    # Estado meta
+    elif event.button == 3 and selected_states["selecting_goal_angle"]:
+        angle = math.atan2(event.ydata - selected_states["goal"][1], event.xdata - selected_states["goal"][0])
+        selected_states["goal"] = (selected_states["goal"][0], selected_states["goal"][1], angle)
+        updateDirection(goal_direction, selected_states["goal"])
+        selected_states["selecting_goal_angle"] = not selected_states["selecting_goal_angle"]
+
+    elif event.button == 3 and not selected_states["selecting_goal_angle"]:
+        selected_states["goal"] = (event.xdata, event.ydata, 0.0)
+        goal_marker.set_data([event.xdata], [event.ydata])
+        selected_states["selecting_goal_angle"] = not selected_states["selecting_goal_angle"]
+    print("Configuración inicial:", selected_states["start"])
+    print("Configuración objetivo:", selected_states["goal"])
+
+    ax.figure.canvas.draw_idle()
 
 controls = [
     (1.0, 1.0),
@@ -345,7 +375,24 @@ controls = [
     (1.0, 1.0)
 ]
 fig, ax = plt.subplots()
+start_marker, = ax.plot([], [], "go", markersize=10, label="Estado inicial")
+goal_marker, = ax.plot([], [], "ro", markersize=10, label="Estado objetivo")
+start_direction, = ax.plot([], [], color="green", linewidth=2)
+goal_direction, = ax.plot([], [], color="red", linewidth=2)
 
+def updateDirection(line, state, length=1.0):
+    x, y, theta = state
+
+    line.set_data([x, x + length * math.cos(theta)], [y, y + length * math.sin(theta)])
+
+selected_states = {
+    "start": None,
+    "goal": None,
+    "selecting_start_angle": False,
+    "selecting_goal_angle": False
+}
+
+fig.canvas.mpl_connect('button_press_event', lambda event: selectStates(event, ax, start_marker, goal_marker))
 robot = Robot(-5, -5, 0, B=B+0.1, radius=1)
 environment = Environment(WORLD, CIRCLES, RECTS) 
 
@@ -356,10 +403,12 @@ ax.set_xlim(environment.world[0], environment.world[1])
 ax.set_ylim(environment.world[2], environment.world[3])
 ax.set_aspect("equal")
 
-plt.show()
 
 states = simulate(robot, environment, controls, 0.05)
-
-print("Estados generados:", len(states))
-print("Estado inicial:", states[0])
-print("Estado final:", states[-1])
+anim = animate(robot, states, ax)
+plt.show()
+print("Configuración inicial:", selected_states["start"])
+print("Configuración objetivo:", selected_states["goal"])
+# print("Estados generados:", len(states))
+# print("Estado inicial:", states[0])
+# print("Estado final:", states[-1])
