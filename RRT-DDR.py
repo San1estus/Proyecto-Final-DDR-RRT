@@ -6,6 +6,8 @@ import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.animation import FuncAnimation
 from matplotlib.patches import Circle, Polygon, Rectangle
+from matplotlib.collections import LineCollection
+import os
 
 from ompl import base as ob
 from ompl import control as oc
@@ -36,10 +38,10 @@ PASO = 0.1                            # paso de propagación
 TIEMPO_MAX = 10.0                     # tiempo máximo de planeación
 SPEED = 2                             # cuadros que se saltan al animar 
 
+GIF_DPI = 60                          # resolución del GIF  
 # Normaliza los angulos al intervalo [-pi, pi)
 def wrap(a):
     return (a + math.pi) % (2 * math.pi) - math.pi
-
 
 # --------------------------------------------------------------------------
 # Robot
@@ -84,7 +86,7 @@ class Robot:
             [cx + WHEEL_WIDTH / 2, cy + WHEEL_LENGTH / 2],
             [cx - WHEEL_WIDTH / 2, cy + WHEEL_LENGTH / 2],
         ])
-        
+
         a = self.theta + math.pi / 2          # ruedas alineadas con la dirección
         R = np.array([[math.cos(a), -math.sin(a)], [math.sin(a), math.cos(a)]])
         return local @ R.T + np.array([self.x, self.y])
@@ -158,7 +160,6 @@ def exacta(s, wr, wl, t):
         return (x + v * t * math.cos(th), y + v * t * math.sin(th), th)
     return (x + v / w * (math.sin(th + w * t) - math.sin(th)), y - v / w * (math.cos(th + w * t) - math.cos(th)), th + w * t)
 
-
 # --------------------------------------------------------------------------
 # Planeación con OMPL
 # --------------------------------------------------------------------------
@@ -171,18 +172,33 @@ def integrateDuration(robot, state, control, duration, paso, integrador):
         state = robot.integrate(state, control, remainder, integrador)
     return state
 
-
-def makePropagator(robot, integrador, paso):
+def makePropagator(robot, integrador, paso, log = None):
     def propagate(state, control, duration, result):
         current = np.array([state.getX(), state.getY(), state.getYaw()])
-        current = integrateDuration(robot, current, (control[0], control[1]), duration, paso, integrador)
-        result.setX(current[0])
-        result.setY(current[1])
-        result.setYaw(wrap(current[2]))       # sin esto OMPL puede dar falsos positivos
+        new = integrateDuration(robot, current, (control[0], control[1]), duration, paso, integrador)
+        if log is not None:
+            log.append((current[0], current[1], new[0], new[1]))
+        
+        result.setX(new[0])
+        result.setY(new[1])
+        result.setYaw(wrap(new[2]))       # sin esto OMPL puede dar falsos positivos
     return propagate
 
+def buildChains(log, environment, radius):
+    chains = []
+    prev_end = None
+    for x0, y0, x1, y1 in log:
+        if not environment.isPointValid(x1, y1, radius):
+            prev_end = None
+            continue
+        if prev_end is not None and abs(x0 - prev_end[0]) < 1e-12 and abs(y0 - prev_end[1]) < 1e-12:
+            chains[-1].append((x1, y1))
+        else:
+            chains.append([(x0, y0), (x1, y1)])
+        prev_end = (x1, y1)
+    return chains
 
-def planDDR(robot, environment, start, goal, integrador="rk4", paso=PASO, tiempo=TIEMPO_MAX):
+def planDDR(robot, environment, start, goal, integrador="rk4", paso=PASO, tiempo=TIEMPO_MAX, log=None):
     space = ob.SE2StateSpace()
     bounds = ob.RealVectorBounds(2)
     bounds.setLow(environment.world[0])
@@ -197,7 +213,7 @@ def planDDR(robot, environment, start, goal, integrador="rk4", paso=PASO, tiempo
 
     ss = oc.SimpleSetup(cSpace)
     ss.setStateValidityChecker(lambda s: environment.isStateValid(s, robot.radius))
-    ss.setStatePropagator(makePropagator(robot, integrador, paso))
+    ss.setStatePropagator(makePropagator(robot, integrador, paso, log))
 
     si = ss.getSpaceInformation()
     si.setPropagationStepSize(paso)
@@ -242,23 +258,24 @@ def replayExacto(environment, robot, controles, s0):
         s = np.array(exacta(s, wr, wl, T))
     return s, choques
 
-
 # --------------------------------------------------------------------------
 # Simulador interactivo
 # --------------------------------------------------------------------------
 class App:
-    HELP = ("Clic izq.: inicio | Clic der.: meta (2do clic = orientación) | " "Enter: planear | r: limpiar | s: captura")
+    HELP = ("Clic izq.: inicio | Clic der.: meta (2do clic = orientación) | " "Enter: planear | r: limpiar | s: captura | g: guardar GIF")
 
     def __init__(self, env, robot, integrador="rk4", paso=PASO):
         self.env, self.robot = env, robot
         self.integrador, self.paso = integrador, paso
         self.pose = {"start": tuple(START), "goal": tuple(GOAL)}
         self.wait_angle = {"start": False, "goal": False}   # ¿falta el clic de orientación?
-        self.anim = None                                    # conservar la referencia
-
-        self.fig, self.ax = plt.subplots(figsize=(8, 8))    # la ÚNICA figura
+        self.anim = None
+        self.fig, self.ax = plt.subplots(figsize=(8, 8))
         env.draw(self.ax)
         robot.draw(self.ax)
+        self.tree = LineCollection([], colors="#8ab4f8", linewidths=0.6, zorder=1)
+        self.ax.add_collection(self.tree)
+        self.sol, = self.ax.plot([], [], color="gold", linewidth=3.5, zorder=4)
         self.marker = {
             "start": self.ax.plot([], [], "go", markersize=10, label="Inicio")[0],
             "goal": self.ax.plot([], [], "ro", markersize=10, label="Meta")[0]}
@@ -300,7 +317,7 @@ class App:
         if event.inaxes is not self.ax or event.xdata is None:
             return
         toolbar = self.fig.canvas.toolbar
-        if toolbar is not None and toolbar.mode != "":      # zoom / pan activos
+        if toolbar is not None and toolbar.mode != "":
             return
         if event.button == 1:
             key = "start"
@@ -318,7 +335,7 @@ class App:
             if not self.env.isPointValid(event.xdata, event.ydata, self.robot.radius):
                 self.status("Ese punto está en colisión, elige otro")
                 return
-            self.stopAnimation()
+            self.clearPlan()
             self.pose[key] = (event.xdata, event.ydata, 0.0)
             self.wait_angle[key] = True
         self.showPose(key)
@@ -334,15 +351,17 @@ class App:
         elif event.key == "s":
             self.fig.savefig("captura.png", dpi=200)
             self.status("Captura guardada en captura.png")
-
+        elif event.key == "g":
+            self.saveGif()
     # Acciones
     def stopAnimation(self):
         if self.anim is not None:
-            self.anim.event_source.stop()
+            if self.anim.event_source is not None:
+                self.anim.event_source.stop()
             self.anim = None
 
     def reset(self):
-        self.stopAnimation()
+        self.clearPlan()
         self.pose = {"start": None, "goal": None}
         self.wait_angle = {"start": False, "goal": False}
         for key in ("start", "goal"):
@@ -350,39 +369,74 @@ class App:
         self.trail.set_data([], [])
         self.status("Limpio. Elige inicio (clic izq.) y meta (clic der.)")
 
+    def clearPlan(self):
+        self.stopAnimation()
+        self.tree.set_segments([])
+        self.sol.set_data([], [])
+        self.trail.set_data([], [])
+
     def planAndAnimate(self):
         if None in self.pose.values() or any(self.wait_angle.values()):
             self.status("Falta elegir inicio y meta (con su orientación)")
             return
-        self.stopAnimation()
-        self.trail.set_data([], [])
+        self.clearPlan()
         self.status("Planificando...")
         self.fig.canvas.flush_events()
 
-        out = planDDR(self.robot, self.env, self.pose["start"], self.pose["goal"], self.integrador, self.paso)
+        log = []
+        out = planDDR(self.robot, self.env, self.pose["start"], self.pose["goal"],
+                      self.integrador, self.paso, log=log)
         if out is None:
             self.status("Sin solución en el tiempo dado. Enter para reintentar")
             return
         _, controles = out
-        traj = replayControls(self.robot, controles, self.pose["start"], self.paso, self.integrador)
+        chains = buildChains(log, self.env, self.robot.radius)
+        traj = replayControls(self.robot, controles, self.pose["start"],
+                              self.paso, self.integrador)
         xs = [s[0] for s in traj]
         ys = [s[1] for s in traj]
 
-        def update(k):
-            self.robot.update(traj[k])
-            self.trail.set_data(xs[:k + 1], ys[:k + 1])
-            return (self.robot.body, self.robot.direction, self.robot.left_wheel,
-                    self.robot.right_wheel, self.trail)
+        G, H = 80, 12
+        N = len(chains)
 
-        frames = list(range(0, len(traj), SPEED))
-        if frames[-1] != len(traj) - 1:
-            frames.append(len(traj) - 1)
-        self.anim = FuncAnimation(self.fig, update, frames=frames,
-                                  interval=self.paso * 1000 / SPEED, repeat=False)
-        self.status(f"Solución: {len(controles)} controles, {len(traj) * self.paso:.0f} s " "| Enter: replanear | r: limpiar | s: captura")
+        def update(k):
+            if k < G:
+                n = int(N * (k + 1) / G)
+                self.tree.set_segments(chains[:n])
+                self.sol.set_data([], [])
+                self.trail.set_data([], [])
+                self.robot.update(traj[0])
+            elif k < G + H:
+                self.tree.set_segments(chains)
+                self.sol.set_data(xs, ys)
+                self.trail.set_data([], [])
+                self.robot.update(traj[0])
+            else:
+                i = min((k - G - H) * SPEED, len(traj) - 1)
+                self.robot.update(traj[i])
+                self.trail.set_data(xs[:i + 1], ys[:i + 1])
+            return (self.tree, self.sol, self.trail, self.robot.body, self.robot.direction,
+                    self.robot.left_wheel, self.robot.right_wheel)
+
+        frames = G + H + math.ceil(len(traj) / SPEED)
+        self.anim = FuncAnimation(self.fig, update, frames=frames, interval=50, repeat=False)
+        self.status(f"Solución: {len(controles)} controles, {len(traj) * self.paso:.0f} s "
+                    "| Enter: replanear | r: limpiar | s: captura|g: guardar GIF")
         self.fig.canvas.draw_idle()
 
+    def saveGif(self):
+        if self.anim is None:
+            self.status("Primero planea (Enter) para tener una animación que guardar")
+            return
+        nombre = time.strftime("simulacion_%Y%m%d_%H%M%S.gif")
+        self.status(f"Guardando {nombre}... (puede tardar un minuto)")
+        self.fig.canvas.flush_events()
+        if self.anim.event_source is not None:
+            self.anim.event_source.stop()
+        self.anim.save(nombre, writer="pillow", fps=20, dpi=GIF_DPI)
+        self.status(f"GIF guardado en {os.path.abspath(nombre)}")
     def run(self):
+        
         plt.show()
 
 
@@ -452,6 +506,7 @@ def experimentoOMPL(robot, env, paso=0.5, N=10):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="RRT para robot diferencial con OMPL")
     ap.add_argument("--integradores", action="store_true", help="experimento Euler vs RK4")
+    ap.add_argument("--tiempo", help="Aumentar/disminuir el tiempo de ejecucion del RRT")
     ap.add_argument("--ompl", action="store_true", help="Euler vs RK4 dentro del RRT")
     ap.add_argument("--paso", type=float, default=0.5, help="paso para --ompl")
     ap.add_argument("--n", type=int, default=10, help="corridas para --ompl")
@@ -465,5 +520,6 @@ if __name__ == "__main__":
     elif args.ompl:
         experimentoOMPL(robot, env, args.paso, args.n)
     else:
+        TIEMPO_MAX = float(args.tiempo) if args.tiempo is not None else TIEMPO_MAX
         app = App(env, robot)
         app.run()
