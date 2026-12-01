@@ -22,16 +22,18 @@ RECTS = [(3.0, -8.0, 1.5, 14.0)]
 # Limites del mundo
 WORLD = [-10, 10, -10, 10]
 
-# Limites de velocidad
-V_MIN, V_MAX = -1, 1
-W_MAX = 1
+# Limite de velocidad de las ruedas
+V_MAX = 1.0
 
 # Configuraciones inicial y meta
 START = [-5, -5, 0.0]
 GOAL = [8, 8, 1.0]
 
 # Robot
-ROBOT_RADIUS = 1
+ROBOT_RADIUS = 1 # El radio para verificar colisiones
+WHEEL_LENGTH = 0.7
+WHEEL_WIDTH = 0.2
+B = 1
     
 def distToRect(px, py, rx, ry, w, h):
         dx = max(rx - px, 0.0, px - (rx + w))
@@ -41,18 +43,6 @@ def distToRect(px, py, rx, ry, w, h):
         return math.hypot(dx, dy)
 
 
-def isPointValid(x, y):
-    d = min(x - WORLD[0], WORLD[1] - x, y - WORLD[2], WORLD[3] - y)
-    for cx, cy, r in CIRCLES:
-        d = min(d, math.hypot(x - cx, y - cy) - r)
-    for px, py, w, h in RECTS:
-        d = min(d, distToRect(x, y, px, py, w, h))
-    return d >= ROBOT_RADIUS
-
-def isStateValid(state):
-    x, y = state.getX(), state.getY()
-    return isPointValid(x, y)
-    
 
 def wrap(a):
     return (a + math.pi) % (2 * math.pi) - math.pi
@@ -64,77 +54,171 @@ def makePropagator(integrador):
         result.setX(s_new[0]); result.setY(s_new[1]); result.setYaw(wrap(s_new[2]))
     return propagate
 # modelo: derivadas del estado (x, y, theta) para controles (v, w)
-def f(s, v, w):
+def f(s, wr, wl):
     theta = s[2]    
+    v = (wr+wl)/2
+    w = (wr-wl)/(2*B)
     return np.array([v*math.cos(theta), v*math.sin(theta), w])
 
-def euler(s, v, w, dt):
-    return s + dt * f(s, v, w)
 
-def rk4(s, v, w, dt):
-    k1 = f(s, v, w)
-    k2 = f(s+dt/2 * k1, v, w)
-    k3 = f(s+dt/2 * k2, v, w)
-    k4 = f(s+dt * k3, v, w)
-    return s + dt/6*(k1+2*k2+2*k3+k4)
+class Robot:
+    def __init__(self, x, y, theta, B, radius):
+        self.x = x
+        self.y = y
+        self.theta = theta
+        self.B = B
+        self.radius = radius
+    def dynamics(self, state, control):
+        _, _, theta = state
+        wr, wl = control
+        v = (wr + wl) / 2
+        w = (wr - wl) / (2 * self.B)
+        dx = v * math.cos(theta)
+        dy = v * math.sin(theta)
+        dtheta = w
+        return np.array([dx, dy, dtheta])
+    def integrate(self, state, control, dt, method='rk4'):
+        if method == 'euler':
+            return self.euler(state, control, dt)
+        elif method == 'rk4':
+            return self.rk4(state, control, dt)
+        else:
+            raise ValueError("Método de integración no soportado: {}".format(method))
+    def euler(self, state, control, dt):
+        return state + dt * self.dynamics(state, control)
 
-def exacta(s, v, w, t):
+    def rk4(self, state, control, dt):
+        k1 = self.dynamics(state, control)
+        k2 = self.dynamics(state+dt/2 * k1, control)
+        k3 = self.dynamics(state+dt/2 * k2, control)
+        k4 = self.dynamics(state+dt * k3, control)
+        return state + dt/6*(k1+2*k2+2*k3+k4)
+    
+    def wheelVertices(self, side):
+        cx = side * self.B
+        cy = 0
+
+        local = np.array([
+            [cx - WHEEL_WIDTH/2, cy - WHEEL_LENGTH/2],
+            [cx + WHEEL_WIDTH/2, cy - WHEEL_LENGTH/2],
+            [cx + WHEEL_WIDTH/2, cy + WHEEL_LENGTH/2],
+            [cx - WHEEL_WIDTH/2, cy + WHEEL_LENGTH/2]
+        ])
+
+        R = np.array([
+            [math.cos(self.theta), -math.sin(self.theta)],
+            [math.sin(self.theta),  math.cos(self.theta)]
+        ])
+
+        # Transformación a coordenadas globales
+        return local @ R.T + np.array([self.x, self.y])
+
+    def draw(self, ax):
+        self.body = Circle((self.x, self.y), self.radius, color="tab:blue", alpha=0.7)
+        ax.add_patch(self.body)
+        self.direction, = ax.plot([self.x, self.x + self.radius * math.cos(self.theta + math.pi/2)],
+                                  [self.y, self.y + self.radius * math.sin(self.theta + math.pi/2)], color="tab:red", linewidth=2)
+        self.left_wheel = Polygon(self.wheelVertices(-1), closed=True, color="tab:gray")
+        self.right_wheel = Polygon(self.wheelVertices(1), closed=True, color="tab:gray")
+        ax.add_patch(self.left_wheel)
+        ax.add_patch(self.right_wheel)
+
+    def update(self, state):
+        self.x, self.y, self.theta = state
+        self.body.center = (self.x, self.y)
+        self.direction.set_data([self.x, self.x+self.radius * math.cos(self.theta + math.pi/2)],
+                                [self.y, self.y+self.radius * math.sin(self.theta + math.pi/2)])
+        self.left_wheel.set_xy(self.wheelVertices(-1))
+        self.right_wheel.set_xy(self.wheelVertices(1))
+
+class Environment:
+    def __init__(self, world, circles, rectangles):
+        self.world = world
+        self.circles = circles
+        self.rectangles = rectangles
+    
+    def isPointValid(self, x, y, robot_radius):
+        d = min(x - self.world[0], self.world[1] - x, y - self.world[2], self.world[3] - y)
+        for cx, cy, r in self.circles:
+            d = min(d, math.hypot(x - cx, y - cy) - r)
+        for px, py, w, h in self.rectangles:
+            d = min(d, distToRect(x, y, px, py, w, h))
+        return d >= robot_radius
+
+    def isStateValid(self, state, robot_radius):
+        x, y = state.getX(), state.getY()
+        return self.isPointValid(x, y, robot_radius)
+
+    def draw(self, ax):
+        for cx, cy, r in self.circles:
+            ax.add_patch(Circle((cx,cy), r, color = "green"))
+        for rx, ry, w, h in self.rectangles:
+            ax.add_patch(Rectangle((rx, ry), w, h, color = "gray"))
+            
+def exacta(s, wr, wl, t):
     # solución analítica para v y w constantes (w != 0): un arco de círculo
     x, y, th = s
+    v = (wr+wl)/2
+    w = (wr-wl)/(2*B)
     if abs(w) < 1e-9:
         return (x+v*t*math.cos(th), y + v*t*math.sin(th), th)
     return (x + v/w * (math.sin(th + w*t) - math.sin(th)), y - v/w * (math.cos(th + w*t) - math.cos(th)), th + w*t)
 
-def planDDR(integrador = euler, paso = 0.05):
-    space = ob.SE2StateSpace()
-    bounds = ob.RealVectorBounds(2)
-    bounds.setLow(-10)
-    bounds.setHigh(10)
-    space.setBounds(bounds)
+# def planDDR(integrador = euler, paso = 0.05):
+#     space = ob.SE2StateSpace()
+#     bounds = ob.RealVectorBounds(2)
+#     bounds.setLow(-10)
+#     bounds.setHigh(10)
+#     space.setBounds(bounds)
 
-    cSpace = oc.RealVectorControlSpace(space, 2)
-    cb = ob.RealVectorBounds(2)
-    cb.setLow(0, V_MIN); cb.setHigh(0, V_MAX)
-    cb.setLow(1, -W_MAX); cb.setHigh(1, W_MAX)
-    cSpace.setBounds(cb)
+#     cSpace = oc.RealVectorControlSpace(space, 2)
+#     cb = ob.RealVectorBounds(2)
+#     cb.setLow(-V_MAX); cb.setHigh(V_MAX)
+#     cSpace.setBounds(cb)
 
-    ss = oc.SimpleSetup(cSpace)
-    ss.setStateValidityChecker(isStateValid)
-    ss.setStatePropagator(makePropagator(integrador))
+#     ss = oc.SimpleSetup(cSpace)
+#     ss.setStateValidityChecker(isStateValid)
+#     ss.setStatePropagator(makePropagator(integrador))
 
-    si =  ss.getSpaceInformation()
-    si.setPropagationStepSize(paso)
-    si.setMinMaxControlDuration(1, 10)
+#     si =  ss.getSpaceInformation()
+#     si.setPropagationStepSize(paso)
+#     si.setMinMaxControlDuration(1, 10)
     
-    start = ss.getStateSpace().allocState()
-    start.setX(START[0]); start.setY(START[1]); start.setYaw(START[2])
+#     start = ss.getStateSpace().allocState()
+#     start.setX(START[0]); start.setY(START[1]); start.setYaw(START[2])
  
-    goal = ss.getStateSpace().allocState()
-    goal.setX(GOAL[0]); goal.setY(GOAL[1]); goal.setYaw(GOAL[2])
+#     goal = ss.getStateSpace().allocState()
+#     goal.setX(GOAL[0]); goal.setY(GOAL[1]); goal.setYaw(GOAL[2])
 
-    ss.setStartAndGoalStates(start, goal, 0.3)
+#     ss.setStartAndGoalStates(start, goal, 0.3)
 
-    ss.setPlanner(oc.RRT(si))
-    solved = ss.solve(5.0)
-    if not ss.haveExactSolutionPath():
-        return None
-    path = ss.getSolutionPath()
-    #path.interpolate()
-    controles = [(path.getControl(i)[0], path.getControl(i)[1], path.getControlDurations()[i]) for i in range(path.getControlCount())]
-    states = [(s.getX(), s.getY(), s.getYaw()) for s in path.getStates()]
-    ##print(ss.haveExactSolutionPath())
-    return states, controles
+#     ss.setPlanner(oc.RRT(si))
+#     solved = ss.solve(5.0)
+#     if not ss.haveExactSolutionPath():
+#         return None
+#     path = ss.getSolutionPath()
+#     #path.interpolate()
+#     controles = [(path.getControl(i)[0], path.getControl(i)[1], path.getControlDurations()[i]) for i in range(path.getControlCount())]
+#     states = [(s.getX(), s.getY(), s.getYaw()) for s in path.getStates()]
+#     ##print(ss.haveExactSolutionPath())
+#     return states, controles
 
 
-def replayExacto(controles, s0):
-    s = np.array(s0, dtype = float)
+def replayExacto(controles, s0, paso):
+    s = np.array(s0, dtype=float)
     choques = 0
-    for v, w, T in controles:
+
+    for vr, vl, duracion in controles:
+        T = duracion
+
         for t in np.linspace(0, T, 21)[1:]:
-            p = exacta(s, v, w, t)
+            p = exacta(s, vr, vl, t)
+
             if not isPointValid(p[0], p[1]):
                 choques += 1
-        s = np.array(exacta(s,v,w,T))
+
+        s = np.array(exacta(s, vr, vl, T))
+
     return s, choques
 
 def plot(states):
@@ -179,16 +263,16 @@ def animate(states):
 
 def experimento():
     s0 = np.array([0.0, 0.0, 0.0])
-    v, w, T = 1, 1, 10
-    ref = exacta(s0, v, w, T)
+    wr, wl, T = 1, 0.2, 10
+    ref = exacta(s0, wr, wl, T)
     #print("dt      err_euler   err_rk4")
     dts, errs_e, errs_r = [], [], []
     for dt in [0.5, 0.2, 0.1, 0.05]:
         se = s0.copy()      # estado integrado con Euler
         sr = s0.copy()      # estado integrado con RK4
         for _ in range(round(T / dt)):
-            se = euler(se, v, w, dt)
-            sr = rk4(sr, v, w, dt)
+            se = euler(se, wr, wl, dt)
+            sr = rk4(sr, wr, wl, dt)
         err_e = math.hypot(se[0] - ref[0], se[1] - ref[1])
         err_r = math.hypot(sr[0] - ref[0], sr[1] - ref[1])
         dts.append(dt)
@@ -208,27 +292,74 @@ def experimento():
     for i in range(len(dts)-1):
         print("RUNGE-KUTTA",math.log(errs_r[i]/errs_r[i+1])/math.log(dts[i]/dts[i+1]))
 
-def experimentoOMPL(paso=0.05, N=10):
-    for nombre, integ in (("Euler", euler), ("RK4", rk4)):
-        errs, chs, tiempos, llega = [], [], [], []
-        for _ in range(N):
-            t0 = time.time()
-            out = planDDR(integ, paso)
-            tc = time.time() - t0
-            if out is None:
-                continue
-            states, controles = out
-            s_real, choques = replayExacto(controles, START)
-            err = math.hypot(s_real[0]-states[-1][0], s_real[1]-states[-1][1])
-            errs.append(err); chs.append(choques); tiempos.append(tc)
-            llega.append(math.hypot(s_real[0] - GOAL[0], s_real[1] - GOAL[1]) < 0.3)
-        success = sum(llega)
-        error_medio = np.mean(errs) if errs else float('nan')
-        con_choques = sum(c > 0 for c in chs)
-        tiempo_medio = np.mean(tiempos) if tiempos else float('nan')
-        print("Intentos:", N,"\nIntegrador:", nombre, "\nLlego a la meta:", success, "\nPlanes con solucion:",len(errs), "\nMedia de error:", error_medio)
-        print("Ejecuciones con choques:", con_choques, "\nTiempo promedio:", tiempo_medio, "\n")
+# def experimentoOMPL(paso=0.05, N=10):
+#     for nombre, integ in (("Euler", euler), ("RK4", rk4)):
+#         errs, chs, tiempos, llega = [], [], [], []
+#         for _ in range(N):
+#             t0 = time.time()
+#             out = planDDR(integ, paso)
+#             tc = time.time() - t0
+#             if out is None:
+#                 continue
+#             states, controles = out
+#             s_real, choques = replayExacto(controles, START, paso)
+#             err = math.hypot(s_real[0]-states[-1][0], s_real[1]-states[-1][1])
+#             errs.append(err); chs.append(choques); tiempos.append(tc)
+#             llega.append(math.hypot(s_real[0] - GOAL[0], s_real[1] - GOAL[1]) < 0.3)
+#         success = sum(llega)
+#         error_medio = np.mean(errs) if errs else float('nan')
+#         con_choques = sum(c > 0 for c in chs)
+#         tiempo_medio = np.mean(tiempos) if tiempos else float('nan')
+#         print("Intentos:", N,"\nIntegrador:", nombre, "\nLlego a la meta:", success, "\nPlanes con solucion:",len(errs), "\nMedia de error:", error_medio)
+#         print("Ejecuciones con choques:", con_choques, "\nTiempo promedio:", tiempo_medio, "\n")
 
-# states = planDDR()
+# states, _ = planDDR()
 # animate(states)
-experimentoOMPL()
+# experimentoOMPL()
+def simulate(robot: Robot, environment: Environment, controls, dt, method='rk4'):
+    state = [robot.x, robot.y, robot.theta]
+    states = [state.copy()]
+    for control in controls:
+        for _ in range(round(1/dt)):
+            state = robot.integrate(state, control, dt, method)
+            states.append(state.copy())
+    return states
+        
+def animate(robot, states, ax, interval=50):
+    def update(frame):
+        robot.update(states[frame])
+        return robot.body, robot.direction, robot.left_wheel, robot.right_wheel
+
+    return FuncAnimation(
+        ax.figure,
+        update,
+        frames=len(states),
+        interval=interval,
+        blit=True
+    )
+
+controls = [
+    (1.0, 1.0),
+    (1.0, 0.2),
+    (0.2, 1.0),
+    (1.0, 1.0)
+]
+fig, ax = plt.subplots()
+
+robot = Robot(-5, -5, 0, B=B+0.1, radius=1)
+environment = Environment(WORLD, CIRCLES, RECTS) 
+
+environment.draw(ax)
+robot.draw(ax)
+
+ax.set_xlim(environment.world[0], environment.world[1])
+ax.set_ylim(environment.world[2], environment.world[3])
+ax.set_aspect("equal")
+
+plt.show()
+
+states = simulate(robot, environment, controls, 0.05)
+
+print("Estados generados:", len(states))
+print("Estado inicial:", states[0])
+print("Estado final:", states[-1])
