@@ -506,7 +506,7 @@ def experimentoOMPL(robot, env, paso=0.5, N=10):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="RRT para robot diferencial con OMPL")
     ap.add_argument("--integradores", action="store_true", help="experimento Euler vs RK4")
-    ap.add_argument("--tiempo", help="Aumentar/disminuir el tiempo de ejecucion del RRT")
+    ap.add_argument("--tiempo", type =float, default = 10,help="Aumentar/disminuir el tiempo de ejecucion del RRT")
     ap.add_argument("--ompl", action="store_true", help="Euler vs RK4 dentro del RRT")
     ap.add_argument("--paso", type=float, default=0.5, help="paso para --ompl")
     ap.add_argument("--n", type=int, default=10, help="corridas para --ompl")
@@ -520,6 +520,6 @@ if __name__ == "__main__":
     elif args.ompl:
         experimentoOMPL(robot, env, args.paso, args.n)
     else:
-        TIEMPO_MAX = float(args.tiempo) if args.tiempo is not None else TIEMPO_MAX
+        TIEMPO_MAX = args.tiempo
         app = App(env, robot)
         app.run()
